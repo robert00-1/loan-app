@@ -1,9 +1,6 @@
+
 from sqlalchemy import Column, Integer, ForeignKey, DateTime, Boolean, String
 from datetime import datetime
-from app.database import Base
-
-
-
 from app.database import Base
 
 
@@ -18,14 +15,18 @@ class Installment(Base):
 
     amount = Column(Integer, nullable=False)
 
+    # Tracks all partial payments received
+    amount_paid = Column(Integer, default=0, nullable=False)
+
     is_paid = Column(Boolean, default=False)
 
     paid_at = Column(DateTime, nullable=True)
 
     late_fee = Column(Integer, default=0)
+
     due_date = Column(DateTime, nullable=True)
 
     checkout_request_id = Column(String, nullable=True)
     merchant_request_id = Column(String, nullable=True)
-    payment_status = Column(String, default="pending")
 
+    payment_status = Column(String, default="pending")

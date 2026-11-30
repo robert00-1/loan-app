@@ -735,22 +735,60 @@ async def mpesa_callback(
         }
 
     # PAYMENT SUCCESS
-    installment.payment_status = "paid"
-    installment.is_paid = True
-    installment.paid_at = datetime.utcnow()
+
+    # Prevent duplicate callback processing
+    if installment.payment_status != "processing":
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Payment already processed"
+        }
+
+    # Extract actual amount received from M-PESA
+    metadata = stk.get("CallbackMetadata", {}).get("Item", [])
+
+    paid_amount = next(
+        (
+            item["Value"]
+            for item in metadata
+            if item.get("Name") == "Amount"
+        ),
+        None
+    )
+
+    if paid_amount is None or paid_amount <= 0:
+        installment.payment_status = "failed"
+        db.commit()
+
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Invalid payment amount"
+        }
+
+    paid_amount = float(paid_amount)
 
     loan = db.query(Loan).filter(
         Loan.id == installment.loan_id
     ).first()
 
-    loan.amount_repaid += installment.amount
-    loan.balance -= installment.amount
+    if not loan:
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Loan not found"
+        }
 
+    # Record actual payment
     repayment = Repayment(
         loan_id=loan.id,
-        amount=installment.amount
+        amount=paid_amount
     )
     db.add(repayment)
+
+    loan.amount_repaid += paid_amount
+    loan.balance = max(0, loan.balance - paid_amount)
+
+    # Do not mark a KSh 1 payment as a fully paid installment
+    installment.payment_status = "partial"
+    installment.is_paid = False
 
     user = db.query(User).filter(
         User.id == loan.user_id
@@ -766,50 +804,14 @@ async def mpesa_callback(
 
     db.commit()
 
-    print("Payment completed successfully.")
-
-    return {
-        "ResultCode": 0,
-        "ResultDesc": "Accepted"
-
-    }
-@app.post("/mpesa/b2c/result")
-async def b2c_result(
-    request: Request,
-    db: Session = Depends(get_db)
-):
-    data = await request.json()
-
-    print("========== B2C RESULT ==========")
-    print(data)
-
-    result = data["Result"]
-
-    originator = str(result["OriginatorConversationID"])
-    result_code = result["ResultCode"]
-    result_desc = result["ResultDesc"]
-
-    loan = db.query(Loan).filter(
-        Loan.originator_conversation_id == originator
-    ).first()
-
-    if loan:
-
-        if result_code == 0:
-            loan.disbursement_status = "completed"
-
-        else:
-            loan.disbursement_status = "failed"
-
-        print(f"Loan {loan.id} -> {loan.disbursement_status}")
-        print(f"Reason: {result_desc}")    
-
-        db.commit()
+    print("Actual M-PESA payment:", paid_amount)
+    print("Remaining loan balance:", loan.balance)
 
     return {
         "ResultCode": 0,
         "ResultDesc": "Accepted"
     }
+
 @app.post("/mpesa/b2c/timeout")
 async def b2c_timeout(
     request: Request,
@@ -882,7 +884,7 @@ def pay_installment_with_mpesa(
 
     response = stk_push(
        phone,
-       installment.amount
+       1
     
 
    )
@@ -1098,9 +1100,5 @@ def visitor_stats(
         "registered_visitors": registered_visitors,
         "loan_applicants": loan_applicants
     }
-
-
-
-
     
     
