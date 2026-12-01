@@ -24,7 +24,17 @@ function Login() {
 
     try {
         // 1. Login
-        const loginResponse = await API.post("/login", formData);
+        const visitorId = localStorage.getItem("visitor_id");
+
+        const loginResponse = await API.post(
+            "/login",
+            formData,
+            {
+                headers: {
+                    "X-Visitor-ID": visitorId
+                }
+            }
+        );
 
         console.log("LOGIN RESPONSE:", loginResponse);
         console.log("LOGIN DATA:", loginResponse.data);

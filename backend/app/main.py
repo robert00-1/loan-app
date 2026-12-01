@@ -13,6 +13,7 @@ from app.models.loan import Loan
 from app.schemas.loan import LoanCreate, LoanResponse, LoanListResponse
 from app.models.repayment import Repayment
 from app.models.visitor import Visitor
+from app.models.login_history import LoginHistory
 from app.schemas.repayment import RepaymentCreate, RepaymentResponse
 from app.models.installment import Installment
 from app.services.mpesa import stk_push
@@ -142,6 +143,7 @@ def register(
 @app.post("/login")
 def login(
     user: UserLogin,
+    request: Request,
     db: Session = Depends(get_db)
 ):
     db_user = db.query(User).filter(
@@ -162,6 +164,16 @@ def login(
             status_code=400,
             detail="Invalid credentials"
         )
+
+    # Record successful login
+    visitor_id = request.headers.get("X-Visitor-ID")
+
+    login_record = LoginHistory(
+        user_id=db_user.id,
+        visitor_id=visitor_id
+    )
+    db.add(login_record)
+    db.commit()
 
     token = create_access_token({
         "user_id": db_user.id
@@ -1299,6 +1311,40 @@ def get_visitors(
         for visitor in visitors
     ]
 
+@app.get("/admin/login-history")
+def get_login_history(
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    # Only admins can view login history
+    admin = db.query(User).filter(
+        User.id == current_user["user_id"]
+    ).first()
+
+    if not admin or not admin.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Admin access required"
+        )
+
+    records = (
+        db.query(LoginHistory, User)
+        .join(User, LoginHistory.user_id == User.id)
+        .order_by(LoginHistory.logged_in_at.desc())
+        .all()
+    )
+
+    return [
+        {
+            "id": history.id,
+            "user_id": account.id,
+            "full_name": account.full_name,
+            "email": account.email,
+            "visitor_id": history.visitor_id,
+            "logged_in_at": history.logged_in_at
+        }
+        for history, account in records
+    ]
 
 # --------------------------------------------------
 # ADMIN: VISITOR STATS
@@ -1341,5 +1387,5 @@ def visitor_stats(
         "loan_applicants": loan_applicants
     }
 
-    
-    
+
+

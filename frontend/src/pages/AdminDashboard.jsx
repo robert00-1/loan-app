@@ -5,11 +5,13 @@ function AdminDashboard() {
     const [stats, setStats] = useState({});
     const [loans, setLoans] = useState([]);
     const [visitors, setVisitors] = useState([]);
+    const [loginHistory, setLoginHistory] = useState([]);
 
     useEffect(() => {
         loadStats();
         loadLoans();
         loadVisitors();
+        loadLoginHistory();
     }, []);
 
     // =========================
@@ -39,6 +41,32 @@ function AdminDashboard() {
             );
         }
     };
+    // =========================
+// LOAD LOGIN HISTORY
+// =========================
+const loadLoginHistory = async () => {
+    try {
+        const token = localStorage.getItem("token");
+
+        const response = await API.get(
+            "/admin/login-history",
+            {
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                },
+            }
+        );
+
+        console.log("Login history:", response.data);
+        setLoginHistory(response.data);
+
+    } catch (err) {
+        console.log(
+            "Login history error:",
+            err.response?.data || err.message
+        );
+    }
+};
 
     // =========================
     // LOAD LOANS
@@ -362,6 +390,72 @@ function AdminDashboard() {
                 </div>
 
             </div>
+
+
+
+{/* =========================
+    LOGIN HISTORY
+========================= */}
+
+<div className="mt-10">
+
+    <h2 className="text-2xl font-bold mb-5">
+        Login History
+    </h2>
+
+    <div className="overflow-x-auto">
+
+        <table className="w-full bg-white shadow rounded">
+
+            <thead>
+                <tr className="bg-blue-700 text-white">
+                    <th className="p-3 text-left">User</th>
+                    <th className="p-3 text-left">Email</th>
+                    <th className="p-3 text-left">Login Time</th>
+                    <th className="p-3 text-left">Visitor ID</th>
+                </tr>
+            </thead>
+
+            <tbody>
+                {loginHistory.length === 0 ? (
+                    <tr>
+                        <td
+                            colSpan="4"
+                            className="p-6 text-center text-gray-500"
+                        >
+                            No login history found
+                        </td>
+                    </tr>
+                ) : (
+                    loginHistory.map((record) => (
+                        <tr key={record.id} className="border-b">
+                            <td className="p-3">
+                                {record.full_name}
+                            </td>
+
+                            <td className="p-3">
+                                {record.email}
+                            </td>
+
+                            <td className="p-3">
+                                {new Date(
+                                    record.logged_in_at
+                                ).toLocaleString()}
+                            </td>
+
+                            <td className="p-3 text-xs">
+                                {record.visitor_id || "-"}
+                            </td>
+                        </tr>
+                    ))
+                )}
+            </tbody>
+
+        </table>
+
+    </div>
+
+</div>
 
 
             {/* =========================
