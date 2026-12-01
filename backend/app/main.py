@@ -1,36 +1,35 @@
-from fastapi import FastAPI, Depends, HTTPException
+
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import Base, engine, SessionLocal
 from app.models.user import User
 from app.schemas.user import UserCreate, UserLogin, ProfileUpdate
-
-from app.auth import create_access_token
+from app.auth import create_access_token, get_current_user
 from app.security import hash_password, verify_password
-from app.auth import get_current_user
-from fastapi.security import OAuth2PasswordBearer
 from app.models.loan import Loan
 from app.schemas.loan import LoanCreate, LoanResponse, LoanListResponse
 from app.models.repayment import Repayment
 from app.models.visitor import Visitor
 from app.schemas.repayment import RepaymentCreate, RepaymentResponse
-from datetime import datetime, timedelta
-import math
 from app.models.installment import Installment
-from fastapi import Request
 from app.services.mpesa import stk_push
 from app.services.b2c import b2c_payment
-from fastapi.middleware.cors import CORSMiddleware
 from app.services.loan_engine import evaluate_loan
 from app.services.interest import calculate_interest
+
+from datetime import datetime, timedelta
+import math
+
 
 class VisitorTrack(BaseModel):
     visitor_id: str
     page: str
 
-Base.metadata.create_all(bind=engine)
 
+Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 
@@ -39,8 +38,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
-         "https://loan-app-zeta-bice.vercel.app",
-    
+        "https://loan-app-zeta-bice.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -56,13 +54,53 @@ def get_db():
         db.close()
 
 
+def normalize_phone(phone: str) -> str:
+    phone = phone.strip().replace(" ", "")
+
+    if phone.startswith("0"):
+        return "254" + phone[1:]
+
+    if phone.startswith("+254"):
+        return phone[1:]
+
+    return phone
+
+
+def complete_loan_if_paid(loan: Loan, user: User):
+    if loan.balance <= 0 and loan.status != "completed":
+        loan.balance = 0
+        loan.status = "completed"
+
+        user.credit_score = min(user.credit_score + 10, 100)
+        user.loan_limit += 5000
+        user.total_loans_repaid += 1
+
+
 @app.get("/")
 def root():
     return {"message": "Loan API running"}
 
 
+# --------------------------------------------------
+# REGISTER
+# --------------------------------------------------
+
 @app.post("/register")
-def register(user: UserCreate,  request: Request, db: Session = Depends(get_db)):
+def register(
+    user: UserCreate,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    existing_user = db.query(User).filter(
+        User.email == user.email
+    ).first()
+
+    if existing_user:
+        raise HTTPException(
+            status_code=400,
+            detail="Email already registered"
+        )
+
     hashed_pw = hash_password(user.password)
 
     new_user = User(
@@ -85,11 +123,10 @@ def register(user: UserCreate,  request: Request, db: Session = Depends(get_db))
             Visitor.visitor_id == visitor_id
         ).first()
 
-        if visitor_id:
+        if visitor:
             visitor.registered = True
             visitor.last_seen = datetime.utcnow()
             visitor.last_page = "/register"
-
             db.commit()
 
     return {
@@ -97,10 +134,19 @@ def register(user: UserCreate,  request: Request, db: Session = Depends(get_db))
         "user_id": new_user.id
     }
 
-@app.post("/login")
-def login(user: UserLogin, db: Session = Depends(get_db)):
 
-    db_user = db.query(User).filter(User.email == user.email).first()
+# --------------------------------------------------
+# LOGIN
+# --------------------------------------------------
+
+@app.post("/login")
+def login(
+    user: UserLogin,
+    db: Session = Depends(get_db)
+):
+    db_user = db.query(User).filter(
+        User.email == user.email
+    ).first()
 
     if not db_user:
         raise HTTPException(
@@ -108,19 +154,28 @@ def login(user: UserLogin, db: Session = Depends(get_db)):
             detail="Invalid credentials"
         )
 
-    if not verify_password(user.password, db_user.hashed_password):
+    if not verify_password(
+        user.password,
+        db_user.hashed_password
+    ):
         raise HTTPException(
             status_code=400,
             detail="Invalid credentials"
         )
-        
 
-    token = create_access_token({"user_id": db_user.id})
+    token = create_access_token({
+        "user_id": db_user.id
+    })
 
     return {
         "access_token": token,
         "token_type": "bearer"
     }
+
+
+# --------------------------------------------------
+# CURRENT USER
+# --------------------------------------------------
 
 @app.get("/me")
 def get_me(
@@ -130,6 +185,12 @@ def get_me(
     db_user = db.query(User).filter(
         User.id == current_user["user_id"]
     ).first()
+
+    if not db_user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
 
     return {
         "id": db_user.id,
@@ -143,34 +204,52 @@ def get_me(
         "credit_score": db_user.credit_score,
         "total_loans_taken": db_user.total_loans_taken,
         "total_loans_repaid": db_user.total_loans_repaid,
-
     }
+
+
+# --------------------------------------------------
+# UPDATE PROFILE
+# --------------------------------------------------
+
 @app.put("/profile")
 def update_profile(
     profile: ProfileUpdate,
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-   db_user = db.query(User).filter(
-       User.id == current_user["user_id"]
-   ).first()
-   db_user.national_id = profile.national_id
-   db_user.gender = profile.gender
-   db_user.marital_status = profile.marital_status
-   db_user.county = profile.county
-   db_user.city = profile.city
-   db_user.address = profile.address
-   db_user.occupation = profile.occupation
-   db_user.employer = profile.employer
-   db_user.monthly_income = profile.monthly_income
-   db_user.employment_status = profile.employment_status
-   db_user.next_of_kin = profile.next_of_kin
-   db_user.next_of_kin_phone = profile.next_of_kin_phone
-   
+    db_user = db.query(User).filter(
+        User.id == current_user["user_id"]
+    ).first()
 
-   db.commit()
-   return {"message": "Profile updated successfully"}
+    if not db_user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
 
+    db_user.national_id = profile.national_id
+    db_user.gender = profile.gender
+    db_user.marital_status = profile.marital_status
+    db_user.county = profile.county
+    db_user.city = profile.city
+    db_user.address = profile.address
+    db_user.occupation = profile.occupation
+    db_user.employer = profile.employer
+    db_user.monthly_income = profile.monthly_income
+    db_user.employment_status = profile.employment_status
+    db_user.next_of_kin = profile.next_of_kin
+    db_user.next_of_kin_phone = profile.next_of_kin_phone
+
+    db.commit()
+
+    return {
+        "message": "Profile updated successfully"
+    }
+
+
+# --------------------------------------------------
+# APPLY FOR LOAN
+# --------------------------------------------------
 
 @app.post("/loans", response_model=LoanResponse)
 def apply_loan(
@@ -182,6 +261,13 @@ def apply_loan(
     db_user = db.query(User).filter(
         User.id == current_user["user_id"]
     ).first()
+
+    if not db_user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
     if not db_user.registration_fee_paid:
         raise HTTPException(
             status_code=400,
@@ -193,12 +279,13 @@ def apply_loan(
             status_code=400,
             detail="Your credit score is too low."
         )
-        
+
     if loan.amount > db_user.loan_limit:
         raise HTTPException(
             status_code=400,
             detail="Requested amount exceeds your loan limit."
         )
+
     active_loan = db.query(Loan).filter(
         Loan.user_id == db_user.id,
         Loan.status == "approved",
@@ -207,16 +294,15 @@ def apply_loan(
 
     if active_loan:
         raise HTTPException(
-           status_code=400,
-           detail="You already have an unpaid loan." 
+            status_code=400,
+            detail="You already have an unpaid loan."
         )
-    loan_status ="pending"
-    
+
     new_loan = Loan(
         user_id=current_user["user_id"],
         amount=loan.amount,
         purpose=loan.purpose,
-        status=loan_status,
+        status="pending",
         amount_repaid=0,
         balance=loan.amount,
         due_date=datetime.utcnow() + timedelta(days=30)
@@ -237,12 +323,14 @@ def apply_loan(
             visitor.applied_for_loan = True
             visitor.last_seen = datetime.utcnow()
             visitor.last_page = "/apply-loan"
-
             db.commit()
 
-    
-
     return new_loan
+
+
+# --------------------------------------------------
+# MY LOANS
+# --------------------------------------------------
 
 @app.get("/loans", response_model=list[LoanListResponse])
 def get_my_loans(
@@ -254,13 +342,18 @@ def get_my_loans(
     ).all()
 
     return loans
+
+
+# --------------------------------------------------
+# GET LOAN INSTALLMENTS
+# --------------------------------------------------
+
 @app.get("/loans/{loan_id}/installments")
 def get_installments(
     loan_id: int,
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    # Check the loan belongs to the logged-in user
     loan = db.query(Loan).filter(
         Loan.id == loan_id,
         Loan.user_id == current_user["user_id"]
@@ -280,159 +373,156 @@ def get_installments(
 
     return installments
 
+
+# --------------------------------------------------
+# ADMIN: GET ALL LOANS
+# --------------------------------------------------
+
 @app.get("/admin/loans")
 def get_all_loans(
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-     db_user = db.query(User).filter(
-         User.id == current_user["user_id"]
-     ).first()
+    db_user = db.query(User).filter(
+        User.id == current_user["user_id"]
+    ).first()
 
-     if not db_user.is_admin:
-         raise HTTPException(
-             status_code=403,
-             detail="Admin access required"
-         )
-         
-     
-     loans = db.query(Loan).all()
+    if not db_user or not db_user.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Admin access required"
+        )
 
-     return loans
+    return db.query(Loan).all()
+
+
+# --------------------------------------------------
+# ADMIN: APPROVE LOAN
+# --------------------------------------------------
+
 @app.put("/admin/loans/{loan_id}/approve")
 def approve_loan(
     loan_id: int,
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    
     db_user = db.query(User).filter(
         User.id == current_user["user_id"]
     ).first()
 
-    if not db_user.is_admin:
+    if not db_user or not db_user.is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin access required"
         )
-        
-    
+
     loan = db.query(Loan).filter(
         Loan.id == loan_id
     ).first()
-
-
 
     if not loan:
         raise HTTPException(
             status_code=404,
             detail="Loan not found"
         )
-        
+
     if loan.status == "approved":
         raise HTTPException(
             status_code=400,
             detail="Loan already approved"
         )
-        
-    
-    loan.status = "approved"
 
-    loan_info = calculate_interest(loan.amount)
-
-    intrest = loan_info["interest"]
-    total_repayment = loan_info["total"]
-
-    loan.balance = total_repayment
-
-    user = db.query(User).filter(
-    User.id == loan.user_id
-    ).first()
-
-    print("========== APPROVE LOAN ==========")
-    print("Loan ID:", loan.id)
-    print("User:", user.full_name)
-    print("Wallet BEFORE:", user.wallet_balance)
-
-    user.loan_limit += loan.amount
-    user.total_loans_taken += 1
-    user.wallet_balance += loan.amount
-
-    print("Loan Amount:", loan.amount)
-    print("Wallet AFTER:", user.wallet_balance)
-
-    months = math.ceil(loan.amount / 2500) 
-    
-    remaining_amount = total_repayment
-
-    for i in range(months):
-
-        if remaining_amount >= 2500:
-            amount = 2500
-
-        else:
-            amount = remaining_amount
-
-        installment   = Installment(
-            loan_id=loan.id,
-            installment_number=i + 1,
-            amount=amount,
-            due_date=datetime.utcnow() + timedelta(days=30 * (i + 1)),
-            is_paid=False,
-            late_fee=0
+    if loan.status != "pending":
+        raise HTTPException(
+            status_code=400,
+            detail="Only pending loans can be approved"
         )
 
-        db.add(installment)
+    user = db.query(User).filter(
+        User.id == loan.user_id
+    ).first()
 
-        remaining_amount -= amount     
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Loan applicant not found"
+        )
 
-    phone = user.phone
-
-    if not phone:
+    if not user.phone:
         raise HTTPException(
             status_code=400,
             detail="User does not have a phone"
         )
 
-    if phone.startswith("0"):
-        phone = "254" + phone[1:]
-    elif phone.startswith("+254"):
-        phone = phone[1:]
+    loan_info = calculate_interest(loan.amount)
 
-    print("Phone from database:", user.phone)
-    print("Phone sent to M-PESA:", phone)    
+    interest = loan_info["interest"]
+    total_repayment = loan_info["total"]
+
+    loan.status = "approved"
+    loan.balance = total_repayment
+
+    user.loan_limit += loan.amount
+    user.total_loans_taken += 1
+    user.wallet_balance += loan.amount
+
+    # Calculate installments from total repayment, including interest.
+    months = math.ceil(total_repayment / 2500)
+    remaining_amount = total_repayment
+
+    for i in range(months):
+        amount = min(2500, remaining_amount)
+
+        installment = Installment(
+            loan_id=loan.id,
+            installment_number=i + 1,
+            amount=amount,
+            amount_paid=0,
+            due_date=datetime.utcnow() + timedelta(days=30 * (i + 1)),
+            is_paid=False,
+            late_fee=0,
+            payment_status="pending"
+        )
+
+        db.add(installment)
+        remaining_amount -= amount
+
+    phone = normalize_phone(user.phone)
 
     response = b2c_payment(
         phone,
         loan.amount
     )
 
-    print(response)
+    print("B2C RESPONSE:", response)
 
     if response.get("ResponseCode") == "0":
         loan.conversation_id = response.get("ConversationID")
-        loan.originator_conversation_id = response.get("OriginatorConversationID")
+        loan.originator_conversation_id = response.get(
+            "OriginatorConversationID"
+        )
         loan.disbursement_status = "processing"
     else:
         loan.disbursement_status = "failed"
 
     db.commit()
-
     db.refresh(user)
-    print("Wallet AFTER COMMIT:", user.wallet_balance)
-    print("=================================")
-
 
     return {
         "message": "Loan approved",
         "borrowed": loan.amount,
-        "intrest": intrest,
+        "interest": interest,
         "total_to_repay": total_repayment,
         "loan_id": loan.id,
         "status": loan.status,
         "disbursement": response
     }
-   
+
+
+# --------------------------------------------------
+# ADMIN: REJECT LOAN
+# --------------------------------------------------
+
 @app.put("/admin/loans/{loan_id}/reject")
 def reject_loan(
     loan_id: int,
@@ -443,13 +533,12 @@ def reject_loan(
         User.id == current_user["user_id"]
     ).first()
 
-    if not db_user.is_admin:
+    if not db_user or not db_user.is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin access required"
         )
-        
-    
+
     loan = db.query(Loan).filter(
         Loan.id == loan_id
     ).first()
@@ -459,24 +548,20 @@ def reject_loan(
             status_code=404,
             detail="Loan not found"
         )
-        
-    
+
     if loan.status == "approved":
         raise HTTPException(
             status_code=400,
             detail="Approved loans cannot be rejected"
         )
-        
-    
+
     if loan.status == "rejected":
         raise HTTPException(
             status_code=400,
             detail="Loan already rejected"
         )
-        
-    
-    loan.status = "rejected"
 
+    loan.status = "rejected"
     db.commit()
 
     return {
@@ -484,6 +569,12 @@ def reject_loan(
         "loan_id": loan_id,
         "status": loan.status
     }
+
+
+# --------------------------------------------------
+# ADMIN STATS
+# --------------------------------------------------
+
 @app.get("/admin/stats")
 def admin_stats(
     current_user=Depends(get_current_user),
@@ -493,45 +584,37 @@ def admin_stats(
         User.id == current_user["user_id"]
     ).first()
 
-    if not db_user.is_admin:
+    if not db_user or not db_user.is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin access required"
         )
-        
-
-    total_users = db.query(User).count()
-
-    total_loans = db.query(Loan).count()
-
-    approved_loans = db.query(Loan).filter(
-        Loan.status == "approved"
-    ).count()
-
-    rejected_loans = db.query(Loan).filter(
-        Loan.status == "rejected"
-    ).count()
-
-    pending_loans = db.query(Loan).filter(
-        Loan.status == "pending"
-    ).count()
 
     return {
-        "total_users": total_users,
-        "total_loans": total_loans,
-        "approved_loans": approved_loans,
-        "rejected_loans": rejected_loans,
-        "pending_loans": pending_loans
+        "total_users": db.query(User).count(),
+        "total_loans": db.query(Loan).count(),
+        "approved_loans": db.query(Loan).filter(
+            Loan.status == "approved"
+        ).count(),
+        "rejected_loans": db.query(Loan).filter(
+            Loan.status == "rejected"
+        ).count(),
+        "pending_loans": db.query(Loan).filter(
+            Loan.status == "pending"
+        ).count()
     }
 
- 
+
+# --------------------------------------------------
+# WALLET INSTALLMENT PAYMENT
+# --------------------------------------------------
+
 @app.post("/installments/{installment_id}/pay")
 def pay_installment(
     installment_id: int,
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    # Find installment
     installment = db.query(Installment).filter(
         Installment.id == installment_id
     ).first()
@@ -542,14 +625,6 @@ def pay_installment(
             detail="Installment not found"
         )
 
-    # Prevent paying twice
-    if installment.is_paid:
-        raise HTTPException(
-            status_code=400,
-            detail="Installment already paid"
-        )
-
-    # Find the loan
     loan = db.query(Loan).filter(
         Loan.id == installment.loan_id,
         Loan.user_id == current_user["user_id"]
@@ -567,84 +642,107 @@ def pay_installment(
             detail="Only approved loans can be repaid"
         )
 
-    # Apply late fee
-    if datetime.utcnow() > installment.due_date:
+    if installment.is_paid:
+        raise HTTPException(
+            status_code=400,
+            detail="Installment already paid"
+        )
 
-        if installment.late_fee == 0:
-            installment.late_fee = 500
-            loan.balance += 500
-
-            user = db.query(User).filter(
-                User.id == loan.user_id
-            ).first()
-
-            user.credit_score = max(
-                user.credit_score - 5,
-                0
-            )
+    if installment.payment_status == "processing":
+        raise HTTPException(
+            status_code=400,
+            detail="An M-Pesa payment is currently being processed"
+        )
 
     user = db.query(User).filter(
         User.id == loan.user_id
     ).first()
 
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
 
-    total_amount = installment.amount + installment.late_fee
+    # Apply the late fee only once.
+    if (
+        installment.due_date
+        and datetime.utcnow() > installment.due_date
+        and installment.late_fee == 0
+    ):
+        installment.late_fee = 500
+        loan.balance += 500
 
+        user.credit_score = max(
+            user.credit_score - 5,
+            0
+        )
 
-    if user.wallet_balance < total_amount:
+    outstanding = (
+        installment.amount
+        + installment.late_fee
+        - installment.amount_paid
+    )
+
+    if outstanding <= 0:
+        installment.is_paid = True
+        installment.payment_status = "paid"
+        installment.paid_at = datetime.utcnow()
+        db.commit()
+
+        return {
+            "message": "Installment already fully paid"
+        }
+
+    if user.wallet_balance < outstanding:
         raise HTTPException(
             status_code=400,
             detail="Insufficient wallet balance"
         )
-    
-    user.wallet_balance -= total_amount
-   
-    # Save repayment
+
+    user.wallet_balance -= outstanding
+
     new_repayment = Repayment(
         loan_id=loan.id,
-        amount=installment.amount
+        amount=outstanding
     )
 
     db.add(new_repayment)
 
-    # Mark installment as paid
+    installment.amount_paid += outstanding
     installment.is_paid = True
+    installment.payment_status = "paid"
     installment.paid_at = datetime.utcnow()
 
-    # Update loan totals
-    loan.amount_repaid += installment.amount
-    loan.balance -= installment.amount
+    loan.amount_repaid += outstanding
+    loan.balance = max(0, loan.balance - outstanding)
 
-    # Complete loan if fully paid
-    if loan.balance <= 0:
-        loan.balance = 0
-        loan.status = "completed"
-
-        user = db.query(User).filter(
-            User.id == loan.user_id
-        ).first()
-
-        user.credit_score = min(
-            user.credit_score + 10,
-            100
-        )
-
-        user.total_loans_repaid += 1
+    complete_loan_if_paid(loan, user)
 
     db.commit()
     db.refresh(new_repayment)
+    db.refresh(installment)
+    db.refresh(loan)
 
     return {
         "message": "Installment paid successfully",
-        "repayment": new_repayment
+        "repayment": new_repayment,
+        "installment_status": installment.payment_status,
+        "amount_paid": installment.amount_paid,
+        "remaining_loan_balance": loan.balance
     }
+
+
+# --------------------------------------------------
+# GET REPAYMENTS
+# --------------------------------------------------
+
 @app.get("/loans/{loan_id}/repayments")
 def get_repayments(
     loan_id: int,
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    
     loan = db.query(Loan).filter(
         Loan.id == loan_id,
         Loan.user_id == current_user["user_id"]
@@ -655,14 +753,18 @@ def get_repayments(
             status_code=404,
             detail="Loan not found"
         )
-        
-    Repayments = db.query(Repayment).filter(
+
+    repayments = db.query(Repayment).filter(
         Repayment.loan_id == loan_id
     ).all()
 
-    return Repayments
+    return repayments
 
- 
+
+# --------------------------------------------------
+# M-PESA CALLBACK
+# --------------------------------------------------
+
 @app.post("/mpesa/callback")
 async def mpesa_callback(
     request: Request,
@@ -673,89 +775,103 @@ async def mpesa_callback(
     print("========== M-PESA CALLBACK ==========")
     print(data)
 
-    stk = data["Body"]["stkCallback"]
+    stk = data.get("Body", {}).get("stkCallback", {})
 
-    checkout_request_id = stk["CheckoutRequestID"]
-    result_code = stk["ResultCode"]
-    result_desc = stk["ResultDesc"]
+    checkout_request_id = stk.get("CheckoutRequestID")
+    result_code = stk.get("ResultCode")
+    result_desc = stk.get("ResultDesc", "")
 
-    # Registration fee payment
+    if not checkout_request_id:
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Missing checkout request ID"
+        }
+
+    # ----------------------------------------------
+    # REGISTRATION FEE CALLBACK
+    # ----------------------------------------------
 
     user = db.query(User).filter(
         User.registration_checkout_request_id == checkout_request_id
     ).first()
 
     if user:
-
         if result_code == 0:
             user.registration_fee_paid = True
-            user.registration_checkout_request_id = None
-
-            db.commit()
-
             print("Registration fee paid successfully.")
-
         else:
             user.registration_fee_paid = False
-            user.registration_checkout_request_id = None
+            print("Registration fee failed:", result_desc)
 
-            db.commit()
-            print(
-                f"Registration fee paid successfully:"
-                 f"{result_code} - {result_desc}"
-            )
+        user.registration_checkout_request_id = None
+        db.commit()
+
         return {
             "ResultCode": 0,
             "ResultDesc": "Accepted"
         }
-            
 
+    # ----------------------------------------------
+    # INSTALLMENT CALLBACK
+    # ----------------------------------------------
 
     installment = db.query(Installment).filter(
         Installment.checkout_request_id == checkout_request_id
     ).first()
 
     if not installment:
+        print("Installment not found for:", checkout_request_id)
+
         return {
             "ResultCode": 0,
             "ResultDesc": "Installment not found"
         }
 
-    # PAYMENT FAILED
-    if result_code != 0:
-        installment.payment_status = "failed"
-
-        db.commit()
-
-        print(f"Payment failed: {result_desc}")
-
-        return {
-            "ResultCode": 0,
-            "ResultDesc": "Payment recorded as failed"
-        }
-
-    # PAYMENT SUCCESS
-
-    # Prevent duplicate callback processing
+    # Only process a callback for a payment awaiting a response.
     if installment.payment_status != "processing":
         return {
             "ResultCode": 0,
             "ResultDesc": "Payment already processed"
         }
 
-    # Extract actual amount received from M-PESA
-    metadata = stk.get("CallbackMetadata", {}).get("Item", [])
+    # PAYMENT FAILED
+    if result_code != 0:
+        installment.payment_status = "failed"
+        db.commit()
+
+        print("Payment failed:", result_desc)
+
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Payment recorded as failed"
+        }
+
+    # PAYMENT SUCCESSFUL
+    metadata = stk.get(
+        "CallbackMetadata", {}
+    ).get("Item", [])
 
     paid_amount = next(
         (
-            item["Value"]
+            item.get("Value")
             for item in metadata
             if item.get("Name") == "Amount"
         ),
         None
     )
 
-    if paid_amount is None or paid_amount <= 0:
+    if paid_amount is None:
+        installment.payment_status = "failed"
+        db.commit()
+
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Payment amount missing"
+        }
+
+    try:
+        paid_amount = float(paid_amount)
+    except (TypeError, ValueError):
         installment.payment_status = "failed"
         db.commit()
 
@@ -764,53 +880,92 @@ async def mpesa_callback(
             "ResultDesc": "Invalid payment amount"
         }
 
-    paid_amount = float(paid_amount)
+    if paid_amount <= 0:
+        installment.payment_status = "failed"
+        db.commit()
+
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Invalid payment amount"
+        }
 
     loan = db.query(Loan).filter(
         Loan.id == installment.loan_id
     ).first()
 
     if not loan:
+        installment.payment_status = "failed"
+        db.commit()
+
         return {
             "ResultCode": 0,
             "ResultDesc": "Loan not found"
         }
 
-    # Record actual payment
-    repayment = Repayment(
-        loan_id=loan.id,
-        amount=paid_amount
-    )
-    db.add(repayment)
-
-    loan.amount_repaid += paid_amount
-    loan.balance = max(0, loan.balance - paid_amount)
-
-    # Do not mark a KSh 1 payment as a fully paid installment
-    installment.payment_status = "partial"
-    installment.is_paid = False
-
     user = db.query(User).filter(
         User.id == loan.user_id
     ).first()
 
-    if loan.balance <= 0:
-        loan.balance = 0
-        loan.status = "completed"
+    if not user:
+        installment.payment_status = "failed"
+        db.commit()
 
-        user.credit_score = min(user.credit_score + 10, 100)
-        user.loan_limit += 5000
-        user.total_loans_repaid += 1
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "User not found"
+        }
+
+    # Record the actual amount received.
+    repayment = Repayment(
+        loan_id=loan.id,
+        amount=paid_amount
+    )
+
+    db.add(repayment)
+
+    # Update the installment by the amount received.
+    installment_total = (
+        installment.amount + installment.late_fee
+    )
+
+    installment.amount_paid = min(
+        installment.amount_paid + paid_amount,
+        installment_total
+    )
+
+    if installment.amount_paid >= installment_total:
+        installment.payment_status = "paid"
+        installment.is_paid = True
+        installment.paid_at = datetime.utcnow()
+    else:
+        installment.payment_status = "partial"
+        installment.is_paid = False
+
+    # Update the actual loan repayment and outstanding balance.
+    loan.amount_repaid += paid_amount
+    loan.balance = max(
+        0,
+        loan.balance - paid_amount
+    )
+
+    complete_loan_if_paid(loan, user)
 
     db.commit()
 
-    print("Actual M-PESA payment:", paid_amount)
+    print("M-PESA amount received:", paid_amount)
+    print("Installment amount paid:", installment.amount_paid)
+    print("Installment status:", installment.payment_status)
     print("Remaining loan balance:", loan.balance)
 
     return {
         "ResultCode": 0,
         "ResultDesc": "Accepted"
     }
+
+
+# --------------------------------------------------
+# B2C TIMEOUT CALLBACK
+# --------------------------------------------------
 
 @app.post("/mpesa/b2c/timeout")
 async def b2c_timeout(
@@ -836,8 +991,12 @@ async def b2c_timeout(
         "ResultCode": 0,
         "ResultDesc": "Accepted"
     }
-      
-    
+
+
+# --------------------------------------------------
+# M-PESA INSTALLMENT STK PUSH
+# --------------------------------------------------
+
 @app.post("/installments/{installment_id}/stk")
 def pay_installment_with_mpesa(
     installment_id: int,
@@ -853,64 +1012,117 @@ def pay_installment_with_mpesa(
             status_code=404,
             detail="Installment not found"
         )
+
+    loan = db.query(Loan).filter(
+        Loan.id == installment.loan_id,
+        Loan.user_id == current_user["user_id"]
+    ).first()
+
+    if not loan:
+        raise HTTPException(
+            status_code=404,
+            detail="Loan not found"
+        )
+
+    if loan.status != "approved":
+        raise HTTPException(
+            status_code=400,
+            detail="Only approved loans can be repaid"
+        )
+
     if installment.is_paid:
         raise HTTPException(
             status_code=400,
             detail="Installment already paid"
         )
 
-    
-    loan = db.query(Loan).filter(
-        Loan.id == installment.loan_id,
-        Loan.user_id == current_user["user_id"]
-    ).first()
-    if not loan:
+    if installment.payment_status == "processing":
         raise HTTPException(
-            status_code=404,
-            detail="loan not found"
+            status_code=400,
+            detail="An M-Pesa payment is already processing"
         )
+
     user = db.query(User).filter(
-        User.id ==loan.user_id
+        User.id == loan.user_id
     ).first()
 
-    phone = user.phone
+    if not user or not user.phone:
+        raise HTTPException(
+            status_code=400,
+            detail="User phone number not found"
+        )
 
-    if phone.startswith("0"):
-        phone = "254" + phone[1:]
+    phone = normalize_phone(user.phone)
+
+    remaining_amount = (
+        installment.amount
+        + installment.late_fee
+        - installment.amount_paid
+    )
+
+    if remaining_amount <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Installment already fully paid"
+        )
 
     print("Phone from database:", user.phone)
-    print("Phone sent to M-PESA:", phone)    
-
+    print("Phone sent to M-PESA:", phone)
+    print("Installment outstanding:", remaining_amount)
 
     response = stk_push(
-       phone,
-       1
-    
+        phone,
+        int(math.ceil(remaining_amount))
+    )
 
-   )
-    print(response)
+    print("STK RESPONSE:", response)
 
     if response.get("ResponseCode") != "0":
         raise HTTPException(
             status_code=400,
             detail=response
         )
-    installment.checkout_request_id = response["CheckoutRequestID"]
-    installment.merchant_request_id = response["MerchantRequestID"]
+
+    checkout_request_id = response.get("CheckoutRequestID")
+    merchant_request_id = response.get("MerchantRequestID")
+
+    if not checkout_request_id:
+        raise HTTPException(
+            status_code=502,
+            detail="M-Pesa did not return a checkout request ID"
+        )
+
+    installment.checkout_request_id = checkout_request_id
+    installment.merchant_request_id = merchant_request_id
     installment.payment_status = "processing"
 
     db.commit()
 
     return {
         "message": "STK Push sent",
+        "checkout_request_id": checkout_request_id,
         "response": response
     }
+
+
+# --------------------------------------------------
+# TEST WALLET
+# --------------------------------------------------
+
 @app.put("/test-wallet/{user_id}")
-def test_wallet(user_id: int, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.id == user_id).first()
+def test_wallet(
+    user_id: int,
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(
+        User.id == user_id
+    ).first()
 
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
 
     user.wallet_balance += 1000
 
@@ -920,6 +1132,12 @@ def test_wallet(user_id: int, db: Session = Depends(get_db)):
     return {
         "wallet_balance": user.wallet_balance
     }
+
+
+# --------------------------------------------------
+# REGISTRATION FEE PAYMENT
+# --------------------------------------------------
+
 @app.post("/registration-fee/pay")
 def pay_registration_fee(
     current_user=Depends(get_current_user),
@@ -936,23 +1154,28 @@ def pay_registration_fee(
             status_code=404,
             detail="User not found"
         )
-    
+
     if user.registration_fee_paid:
         raise HTTPException(
             status_code=400,
             detail="Registration fee already paid"
         )
-    
+
     if not user.phone:
         raise HTTPException(
             status_code=400,
             detail="Phone number not found"
         )
 
-    print("USER:", user.full_name)
-    print("PHONE:", user.phone)
+    if user.registration_checkout_request_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Registration payment is already processing"
+        )
 
-    response = stk_push(user.phone, 5)
+    phone = normalize_phone(user.phone)
+
+    response = stk_push(phone, 5)
 
     print("STK RESPONSE:", response)
 
@@ -961,9 +1184,11 @@ def pay_registration_fee(
             status_code=400,
             detail=response
         )
+
     user.registration_checkout_request_id = response.get(
         "CheckoutRequestID"
     )
+
     db.commit()
 
     return {
@@ -974,10 +1199,15 @@ def pay_registration_fee(
         "response": response
     }
 
+
+# --------------------------------------------------
+# REGISTRATION FEE STATUS
+# --------------------------------------------------
+
 @app.get("/registration-fee/status")
 def registration_fee_status(
     current_user=Depends(get_current_user),
-    db:Session = Depends(get_db)
+    db: Session = Depends(get_db)
 ):
     user = db.query(User).filter(
         User.id == current_user["user_id"]
@@ -988,18 +1218,21 @@ def registration_fee_status(
             status_code=404,
             detail="User not found"
         )
-    
+
     return {
         "registration_fee_paid": user.registration_fee_paid
     }
+
+
+# --------------------------------------------------
+# TRACK VISITORS
+# --------------------------------------------------
 
 @app.post("/visitors/track")
 def track_visitor(
     data: VisitorTrack,
     db: Session = Depends(get_db)
-): 
-    
-
+):
     visitor = db.query(Visitor).filter(
         Visitor.visitor_id == data.visitor_id
     ).first()
@@ -1007,7 +1240,6 @@ def track_visitor(
     if visitor:
         visitor.last_seen = datetime.utcnow()
         visitor.last_page = data.page
-
     else:
         visitor = Visitor(
             visitor_id=data.visitor_id,
@@ -1024,10 +1256,15 @@ def track_visitor(
         "message": "Visitor tracked"
     }
 
+
+# --------------------------------------------------
+# ADMIN: GET VISITORS
+# --------------------------------------------------
+
 @app.get("/admin/visitors")
 def get_visitors(
     current_user=Depends(get_current_user),
-    db:Session = Depends(get_db)
+    db: Session = Depends(get_db)
 ):
     db_user = db.query(User).filter(
         User.id == current_user["user_id"]
@@ -1038,12 +1275,13 @@ def get_visitors(
             status_code=404,
             detail="User not found"
         )
-    
+
     if not db_user.is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin access required"
         )
+
     visitors = db.query(Visitor).order_by(
         Visitor.last_seen.desc()
     ).all()
@@ -1060,6 +1298,11 @@ def get_visitors(
         }
         for visitor in visitors
     ]
+
+
+# --------------------------------------------------
+# ADMIN: VISITOR STATS
+# --------------------------------------------------
 
 @app.get("/admin/visitor-stats")
 def visitor_stats(
@@ -1082,15 +1325,12 @@ def visitor_stats(
             detail="Admin access required"
         )
 
-    # Count all visitors
     total_visitors = db.query(Visitor).count()
 
-    # Count visitors who registered
     registered_visitors = db.query(Visitor).filter(
         Visitor.registered == True
     ).count()
 
-    # Count visitors who applied for a loan
     loan_applicants = db.query(Visitor).filter(
         Visitor.applied_for_loan == True
     ).count()
@@ -1100,5 +1340,6 @@ def visitor_stats(
         "registered_visitors": registered_visitors,
         "loan_applicants": loan_applicants
     }
+
     
     
